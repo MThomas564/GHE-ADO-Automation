@@ -7,7 +7,7 @@ resources:
     - repository: adoTemplates
       type: git
       name: GHE-ADO-Automation
-      ref:  main
+      ref: refs/heads/main
 
 variables:
   - group: 'ghe-automation'
@@ -17,9 +17,10 @@ variables:
 
 stages:
 
-  - template: templates\fetch-ghe-release@adoTemplates
+  - template: /ado/templates/fetch-ghe-release.yml@adoTemplates
     parameters:
-      gheRepository: '{GHE Repo path}'
+      gheHost: '{subdomain}.ghe.com'
+      gheRepository: '{owner}/{repo}'
 
   - stage: Dev
     displayName: '🦺 Deploy to Dev'
