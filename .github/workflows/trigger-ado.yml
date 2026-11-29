@@ -1,0 +1,73 @@
+name: Trigger Azure DevOps Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      azure-devops-project-url:
+        description: Azure DevOps project URL
+        required: true
+        type: string
+      azure-pipeline-name:
+        description: Name of the Azure DevOps pipeline to trigger
+        required: true
+        type: string
+      artefact-name:
+        description: The name of the release artefact
+        required: true
+        type: string
+      tag:
+        description: The tag for the release
+        required: true
+        type: string
+      version:
+        description: The version for the release
+        required: true
+        type: string
+      migrations-artefact-name:
+        description: Optional name of the EF Core migrations bundle release artefact. Only passed to ADO when set.
+        required: false
+        type: string
+        default: ""
+    secrets:
+      AZURE_DEVOPS_SECRET:
+        description: Azure DevOps client secret with permission to queue the pipeline
+        required: true
+
+jobs:
+  trigger-ado:
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Get Azure DevOps access token
+        uses: MThomas564/GHE-ADO-Automation/.github/actions/ado-auth@v1
+        id: ado-auth
+        with:
+          client-id: ${{ vars.AZURE_DEVOPS_CLIENTID }}
+          client-secret: ${{ secrets.AZURE_DEVOPS_SECRET }}
+          tenant-id: ${{ vars.AZURE_TENANTID }}
+      - name: Build pipeline variables
+        id: variables
+        shell: bash
+        env:
+          ARTEFACT_NAME: ${{ inputs.artefact-name }}
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ inputs.version }}
+          MIGRATIONS_ARTEFACT_NAME: ${{ inputs.migrations-artefact-name }}
+        run: |
+          json=$(jq -cn \
+            --arg artefact "$ARTEFACT_NAME" \
+            --arg tag "$TAG" \
+            --arg version "$VERSION" \
+            --arg migrations "$MIGRATIONS_ARTEFACT_NAME" \
+            '{"artefact-name": $artefact, "tag": $tag, "version": $version}
+              + (if $migrations != "" then {"migrations-artefact-name": $migrations} else {} end)')
+
+          echo "json=$json" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger ADO
+        uses: Azure/pipelines@v1.2
+        with:
+          azure-devops-project-url: ${{ inputs.azure-devops-project-url }}
+          azure-pipeline-name: ${{ inputs.azure-pipeline-name }}
+          azure-devops-token: ${{ steps.ado-auth.outputs.ado-token }}
+          azure-pipeline-variables: ${{ steps.variables.outputs.json }}

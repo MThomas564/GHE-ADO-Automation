@@ -1,0 +1,362 @@
+# Stage template: resolves a specific GitHub Enterprise release,
+# downloads the exact release asset(s) requested and publishes them
+# as an Azure DevOps pipeline artifact for later deployment stages.
+#
+# Expected pipeline variables:
+#   tag
+#   artefact-name
+#   version
+#   migrations-artefact-name  (only when includeMigrations: true)
+#
+# Outputs for later stages:
+#   stageDependencies.GitHubRelease.FetchRelease.outputs['resolve.releaseTag']
+#   stageDependencies.GitHubRelease.FetchRelease.outputs['resolve.assetName']
+#   stageDependencies.GitHubRelease.FetchRelease.outputs['resolve.version']
+#   stageDependencies.GitHubRelease.FetchRelease.outputs['resolve.migrationsAssetName']  (only when includeMigrations: true)
+#
+# GitHub App authentication (pipeline variables or a linked variable group):
+#   GHE_APP_CLIENT_ID   App client ID
+#   GHE_APP_PRIVATE_KEY   Secret: full RSA PEM private key, either multiline
+#                         or single-line with literal \n in place of newlines
+# Install the App on gheRepository with repository Contents: read permission
+# (including access to releases and assets). The installation token is
+# restricted to that repository and Contents: read. Keep the key secret;
+# do not pass it as a template parameter or print it. To roll back, restore
+# the previous template revision and its GHE_TOKEN secret; revoke the App key
+# if no longer used and remove the App variables.
+
+parameters:
+- name: dependsOn
+  type: object
+  default: []
+
+# No defaults: the caller must pin the repository so the token scope
+# cannot be redirected at queue time.
+- name: gheHost
+  type: string
+
+- name: gheRepository
+  type: string
+
+- name: artifactName
+  type: string
+  default: github-release
+
+# Opt-in: when true, the asset named by the $(migrations-artefact-name)
+# pipeline variable (EF Core migrations bundle) is also downloaded and
+# published in the same pipeline artifact.
+- name: includeMigrations
+  type: boolean
+  default: false
+
+stages:
+- stage: GitHubRelease
+  displayName: 'Fetch GitHub release'
+  dependsOn: ${{ parameters.dependsOn }}
+
+  jobs:
+  - job: FetchRelease
+    displayName: Download release asset and publish artifact
+
+    pool:
+      vmImage: ubuntu-latest
+
+    steps:
+    - checkout: none
+
+    - pwsh: |
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+
+        function Test-MissingValue([string] $value) {
+          return [string]::IsNullOrWhiteSpace($value) -or $value.Trim().StartsWith('$(')
+        }
+
+        if (Test-MissingValue $env:GHE_APP_CLIENT_ID) {
+          throw "GHE_APP_CLIENT_ID is not set. Add the GitHub App client ID as a pipeline variable."
+        }
+
+        if (Test-MissingValue $env:GHE_APP_PRIVATE_KEY) {
+          throw "GHE_APP_PRIVATE_KEY is not set. Add the GitHub App private key as a secret pipeline variable."
+        }
+
+        if (Test-MissingValue $env:GHE_HOST) {
+          throw "GHE_HOST is required."
+        }
+
+        if ((Test-MissingValue $env:GHE_REPOSITORY) -or
+            $env:GHE_REPOSITORY -notmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]*/[A-Za-z0-9_-][A-Za-z0-9_.-]*$') {
+          throw "GHE_REPOSITORY is required (owner/repo)."
+        }
+
+        if (Test-MissingValue $env:RELEASE_TAG) {
+          throw "Release tag is required."
+        }
+
+        if (Test-MissingValue $env:ASSET_NAME) {
+          throw "Artefact name is required."
+        }
+
+        if (Test-MissingValue $env:VERSION) {
+          throw "Version is required."
+        }
+
+        $releaseTag = $env:RELEASE_TAG.Trim()
+        $assetName = $env:ASSET_NAME.Trim()
+        $version = $env:VERSION.Trim()
+
+        #
+        # Optional EF Core migrations bundle (opt-in via includeMigrations).
+        # An undefined ADO macro is left as the literal
+        # '$(migrations-artefact-name)', so treat that as unset.
+        #
+        $includeMigrations = $env:INCLUDE_MIGRATIONS -eq 'True'
+        $migrationsAssetName = $null
+
+        if ($includeMigrations) {
+          if (Test-MissingValue $env:MIGRATIONS_ASSET_NAME) {
+            throw "Migrations artefact name is required when includeMigrations is true."
+          }
+
+          $migrationsAssetName = $env:MIGRATIONS_ASSET_NAME.Trim()
+        }
+
+        $apiBase = "https://$($env:GHE_HOST)/api/v3"
+
+        # Sign an App JWT locally; never write the key or JWT to disk or logs.
+        function ConvertTo-Base64Url([byte[]] $bytes) {
+          return [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+        }
+
+        $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        $jwtHeader = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes('{"alg":"RS256","typ":"JWT"}'))
+        $jwtPayloadJson = @{
+          iat = $now - 60
+          exp = $now + 540
+          iss = $env:GHE_APP_CLIENT_ID.Trim()
+        } | ConvertTo-Json -Compress
+        $jwtPayload = ConvertTo-Base64Url ([Text.Encoding]::UTF8.GetBytes($jwtPayloadJson))
+        $jwtInput = "$jwtHeader.$jwtPayload"
+        try {
+          # A small .NET wrapper handles ImportFromPem's ReadOnlySpan argument,
+          # which cannot be invoked directly by every PowerShell version.
+          Add-Type -TypeDefinition @'
+        using System.Security.Cryptography;
+        public static class ReleaseAppSigner {
+          public static byte[] Sign(string pem, byte[] data) {
+            using (RSA rsa = RSA.Create()) {
+              rsa.ImportFromPem(pem);
+              return rsa.SignData(data, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+            }
+          }
+        }
+        '@
+          $pem = $env:GHE_APP_PRIVATE_KEY.Replace('\r\n', "`n").Replace('\n', "`n")
+          $signature = [ReleaseAppSigner]::Sign($pem, [Text.Encoding]::ASCII.GetBytes($jwtInput))
+        }
+        catch {
+          throw "Failed to sign the GitHub App JWT. Check that GHE_APP_PRIVATE_KEY is an unencrypted RSA PEM private key."
+        }
+        finally {
+          $pem = $null
+        }
+        $jwt = "$jwtInput.$(ConvertTo-Base64Url $signature)"
+        $appHeaders = @{
+          Authorization          = "Bearer $jwt"
+          Accept                 = 'application/vnd.github+json'
+          'X-GitHub-Api-Version' = '2022-11-28'
+        }
+
+        try {
+          $installation = Invoke-RestMethod -Method Get `
+            -Uri "$apiBase/repos/$($env:GHE_REPOSITORY)/installation" -Headers $appHeaders -Verbose:$false -Debug:$false
+        }
+        catch {
+          throw "Failed to discover the GitHub App installation. Check the App credentials, repository access and host."
+        }
+        if ($null -eq $installation -or $null -eq $installation.PSObject.Properties['id'] -or
+            "$($installation.id)" -notmatch '^[1-9][0-9]*$') {
+          throw "GitHub App installation response is missing a valid installation ID."
+        }
+
+        $repositoryName = $env:GHE_REPOSITORY.Split('/')[1]
+        $tokenRequest = @{
+          repositories = @($repositoryName)
+          permissions = @{ contents = 'read' }
+        } | ConvertTo-Json -Compress
+        try {
+          $tokenResponse = Invoke-RestMethod -Method Post `
+            -Uri "$apiBase/app/installations/$($installation.id)/access_tokens" `
+            -Headers $appHeaders -ContentType 'application/json' -Body $tokenRequest -Verbose:$false -Debug:$false
+        }
+        catch {
+          throw "Failed to create a repository-scoped GitHub App installation token. Check App installation and Contents read permission."
+        }
+        $appHeaders = $null
+        $jwt = $null
+        if ($null -eq $tokenResponse -or $null -eq $tokenResponse.PSObject.Properties['token'] -or
+            [string]::IsNullOrWhiteSpace($tokenResponse.token) -or $tokenResponse.token -match '[\r\n]') {
+          throw "GitHub App installation token response is missing a valid token."
+        }
+        $installationToken = $tokenResponse.token
+        $tokenResponse = $null
+        # Escape logging-command data before registering the token for masking.
+        $secretCommandValue = $installationToken.Replace('%', '%AZP25')
+        Write-Host "##vso[task.setsecret]$secretCommandValue"
+        $secretCommandValue = $null
+
+        $apiHeaders = @{
+          Authorization          = "token $installationToken"
+          Accept                 = 'application/vnd.github+json'
+          'X-GitHub-Api-Version' = '2022-11-28'
+        }
+
+        #
+        # Resolve the exact GitHub release.
+        #
+        $escapedTag = [System.Uri]::EscapeDataString($releaseTag)
+        $releaseUri = "$apiBase/repos/$($env:GHE_REPOSITORY)/releases/tags/$escapedTag"
+
+        Write-Host "Resolving GitHub release"
+        Write-Host "Repository: $($env:GHE_REPOSITORY)"
+        Write-Host "Tag: $releaseTag"
+        Write-Host "Version: $version"
+        Write-Host "Artefact: $assetName"
+
+        if ($includeMigrations) {
+          Write-Host "Migrations artefact: $migrationsAssetName"
+        }
+
+        try {
+          $release = Invoke-RestMethod `
+            -Method Get `
+            -Uri $releaseUri `
+            -Headers $apiHeaders
+        }
+        catch {
+          throw "Failed to resolve release '$releaseTag' from '$releaseUri'. Check repository, tag, host and token permissions."
+        }
+
+        if ($null -eq $release -or [string]::IsNullOrWhiteSpace($release.tag_name)) {
+          throw "Release metadata was empty or missing tag_name."
+        }
+
+        #
+        # Sanity check that GitHub returned the release we requested.
+        #
+        if ($release.tag_name -ne $releaseTag) {
+          throw "Resolved GitHub release tag '$($release.tag_name)' does not match requested tag '$releaseTag'."
+        }
+
+        #
+        # Find and download the exact release asset(s).
+        #
+        $assets = @(
+          $release.assets |
+          Where-Object { $null -ne $_ }
+        )
+
+        if ($assets.Count -eq 0) {
+          throw "Release '$releaseTag' has no assets."
+        }
+
+        #
+        # Download directly into the folder that will become
+        # the Azure DevOps pipeline artifact.
+        #
+        $stagingDir = Join-Path `
+          $env:BUILD_ARTIFACTSTAGINGDIRECTORY `
+          'release'
+
+        New-Item `
+          -Path $stagingDir `
+          -ItemType Directory `
+          -Force | Out-Null
+
+        $assetDownloadHeaders = @{
+          Authorization          = "token $installationToken"
+          Accept                 = 'application/octet-stream'
+          'X-GitHub-Api-Version' = '2022-11-28'
+        }
+
+        function Save-ReleaseAsset([string] $name) {
+          $matchingAssets = @(
+            $assets |
+            Where-Object { $_.name -eq $name }
+          )
+
+          if ($matchingAssets.Count -eq 0) {
+            $available = ($assets | ForEach-Object { $_.name }) -join ', '
+
+            throw "Asset '$name' was not found on release '$releaseTag'. Available assets: $available"
+          }
+
+          if ($matchingAssets.Count -gt 1) {
+            throw "Multiple assets named '$name' were returned for release '$releaseTag'."
+          }
+
+          $matchedAsset = $matchingAssets[0]
+          $downloadPath = Join-Path $stagingDir $matchedAsset.name
+          $assetDownloadUri = "$apiBase/repos/$($env:GHE_REPOSITORY)/releases/assets/$($matchedAsset.id)"
+
+          try {
+            Invoke-WebRequest `
+              -Uri $assetDownloadUri `
+              -Headers $assetDownloadHeaders `
+              -OutFile $downloadPath
+          }
+          catch {
+            throw "Failed to download release asset '$($matchedAsset.name)' from '$assetDownloadUri'."
+          }
+
+          Write-Host "Downloaded asset: $downloadPath"
+
+          return $matchedAsset
+        }
+
+        $asset = Save-ReleaseAsset $assetName
+
+        $migrationsAsset = $null
+
+        if ($includeMigrations) {
+          $migrationsAsset = Save-ReleaseAsset $migrationsAssetName
+        }
+
+        Write-Host "Resolved release tag: $($release.tag_name)"
+        Write-Host "Version: $version"
+
+        #
+        # Outputs for subsequent ADO stages.
+        #
+        Write-Host "##vso[task.setvariable variable=releaseTag;isOutput=true]$($release.tag_name)"
+        Write-Host "##vso[task.setvariable variable=assetName;isOutput=true]$($asset.name)"
+        Write-Host "##vso[task.setvariable variable=version;isOutput=true]$version"
+
+        if ($null -ne $migrationsAsset) {
+          Write-Host "##vso[task.setvariable variable=migrationsAssetName;isOutput=true]$($migrationsAsset.name)"
+        }
+
+        Write-Host "##vso[build.addbuildtag]$($release.tag_name)"
+
+      name: resolve
+      displayName: Resolve and download GitHub Enterprise release asset(s)
+
+      env:
+        RELEASE_TAG: $(tag)
+        ASSET_NAME: $(artefact-name)
+        VERSION: $(version)
+        INCLUDE_MIGRATIONS: ${{ parameters.includeMigrations }}
+        ${{ if parameters.includeMigrations }}:
+          MIGRATIONS_ASSET_NAME: $(migrations-artefact-name)
+        GHE_REPOSITORY: ${{ parameters.gheRepository }}
+        GHE_HOST: ${{ parameters.gheHost }}
+        GHE_APP_CLIENT_ID: $(GHE_APP_CLIENT_ID)
+        GHE_APP_PRIVATE_KEY: $(GHE_APP_PRIVATE_KEY)
+
+    - task: PublishPipelineArtifact@1
+      displayName: Publish GitHub release asset(s)
+
+      inputs:
+        targetPath: '$(Build.ArtifactStagingDirectory)/release'
+        artifact: ${{ parameters.artifactName }}
+        publishLocation: pipeline

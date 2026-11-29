@@ -1,0 +1,48 @@
+name: Azure DevOps Authentication
+description: Authenticate to Azure DevOps using an Entra service principal
+
+inputs:
+  client-id:
+    description: Entra application client ID
+    required: true
+  tenant-id:
+    description: Entra tenant ID
+    required: true
+  client-secret:
+    description: Entra application client secret
+    required: true
+
+outputs:
+  ado-token:
+    description: Azure DevOps access token
+    value: ${{ steps.token.outputs.ado-token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Get Azure DevOps access token
+      id: token
+      shell: bash
+      env:
+        CLIENT_ID: ${{ inputs.client-id }}
+        CLIENT_SECRET: ${{ inputs.client-secret }}
+        TENANT_ID: ${{ inputs.tenant-id }}
+      run: |
+        RESPONSE=$(curl --fail-with-body --silent \
+          --request POST \
+          --header "Content-Type: application/x-www-form-urlencoded" \
+          --data-urlencode "client_id=${CLIENT_ID}" \
+          --data-urlencode "client_secret=${CLIENT_SECRET}" \
+          --data-urlencode "grant_type=client_credentials" \
+          --data-urlencode "scope=https://app.vssps.visualstudio.com/.default" \
+          "https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token")
+
+        TOKEN=$(echo "$RESPONSE" | jq -r '.access_token')
+
+        if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+          echo "Failed to acquire Azure DevOps access token"
+          exit 1
+        fi
+
+        echo "::add-mask::$TOKEN"
+        echo "ado-token=$TOKEN" >> "$GITHUB_OUTPUT"

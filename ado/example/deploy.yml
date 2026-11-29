@@ -1,0 +1,82 @@
+trigger: none
+pr: none
+
+#Update this to match your template repository location
+resources:
+  repositories:
+    - repository: adoTemplates
+      type: git
+      name: GHE-ADO-Automation
+      ref:  main
+
+variables:
+  - group: 'ghe-automation'
+
+  - name: _packagePath
+    value: '$(Pipeline.Workspace)/github-release/$(artefact-name)'
+
+stages:
+
+  - template: templates\fetch-ghe-release@adoTemplates
+    parameters:
+      gheRepository: '{GHE Repo path}'
+
+  - stage: Dev
+    displayName: '🦺 Deploy to Dev'
+    dependsOn: GitHubRelease
+    condition: succeeded()
+
+    jobs:
+      - deployment: DeployDev
+        environment: dev
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebApp@1
+                  inputs:
+                    azureSubscription: ''
+                    appType: webApp
+                    appName: $(AzWebApp)
+                    package: $(_packagePath)
+
+
+  - stage: Test
+    displayName: '🦺 Deploy to Test'
+    dependsOn: Dev
+    condition: |
+      and(
+        succeeded(),
+        not(contains(variables['version'], '-rc.'))
+      )
+    jobs:
+      - deployment: DeployTest
+        environment: test
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebApp@1
+                  inputs:
+                    azureSubscription: ''
+                    appType: webApp
+                    appName: $(AzWebApp)
+                    package: $(_packagePath)
+
+  - stage: Prod
+    displayName: '🦺 Deploy to Prod'
+    dependsOn: Test
+    condition: succeeded()
+    jobs:
+      - deployment: DeployProd
+        environment: prod
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebApp@1
+                  inputs:
+                    azureSubscription: ''
+                    appType: webApp
+                    appName: $(AzWebApp)
+                    package: $(_packagePath)
