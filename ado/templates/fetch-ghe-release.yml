@@ -21,9 +21,7 @@
 # Install the App on gheRepository with repository Contents: read permission
 # (including access to releases and assets). The installation token is
 # restricted to that repository and Contents: read. Keep the key secret;
-# do not pass it as a template parameter or print it. To roll back, restore
-# the previous template revision and its GHE_TOKEN secret; revoke the App key
-# if no longer used and remove the App variables.
+# do not pass it as a template parameter or print it.
 
 parameters:
 - name: dependsOn
